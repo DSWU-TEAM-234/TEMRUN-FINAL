@@ -5,14 +5,39 @@ import android.util.Log
 import com.temrun_finalprojects.breathing.audio.AudioProcessor
 import org.tensorflow.lite.Interpreter
 import java.io.IOException
+import kotlin.concurrent.Volatile
 import kotlin.math.cos
 import kotlin.math.sin
 
 
 object ModelInterpreter {
     private const val TAG = "ModelInterpreter"
-    private var abnormalCount = 0 // 비정상 감지 횟수
+    @Volatile private var abnormalCount = 0 // 비정상 감지 횟수
     private const val ABNORMAL_THRESHOLD = 1 // 비정상 임계값
+    private var model1: Interpreter? = null // 모델파일 한번만 로드해서 사용할 수 있도록
+    private var model2: Interpreter? = null // 모델파일 한번만 로드해서 사용할 수 있도록
+
+    @Synchronized
+    private fun getModel1(context: Context): Interpreter =
+        model1 ?: Interpreter(
+            com.temrun_finalprojects.util.FileUtil.loadModelFile(
+                context.applicationContext, "improve_CNN_MLP_only_MetaData_3s.tflite"
+            )
+        ).also { model1 = it }
+
+    @Synchronized
+    private fun getModel2(context: Context): Interpreter =
+        model2 ?: Interpreter(
+            com.temrun_finalprojects.util.FileUtil.loadModelFile(
+                context.applicationContext, "model2_lite_v1.tflite"
+            )
+        ).also { model2 = it }
+
+    @Synchronized
+    fun release() {
+        model1?.close(); model1 = null
+        model2?.close(); model2 = null
+    }
 
     // -----------------------------
     // ✅ 개선된 모델1 정규화 기준 (3초 세그먼트 기준 학습 값)
@@ -38,15 +63,8 @@ object ModelInterpreter {
         pattern: String
     ): String {
         Log.d(TAG, "Model 1 시작")
-
         // 개선된 모델 파일 로드 (3초 세그먼트 학습 모델)
-        val tflite = Interpreter(
-            com.temrun_finalprojects.util.FileUtil.loadModelFile(
-                context!!, "improve_CNN_MLP_only_MetaData_3s.tflite"
-            )
-        )
-
-        Log.d(TAG, "Model 1 로드 완료")
+        val tflite = getModel1(context!!)
 
         // CNN 입력 형태로 재구성: (1, 128, 128, 1)
         val cnnInput = Array(1) { Array(128) { Array(128) { FloatArray(1) } } }
@@ -73,7 +91,11 @@ object ModelInterpreter {
         // -----------------------------
         // 3. 호흡 패턴 → 원핫 벡터
         // -----------------------------
-        val patternOneHot = patternMap[pattern] ?: floatArrayOf(0f, 0f, 0f)
+        val patternOneHot = patternMap[pattern.replace("_", ":")]
+            ?: run {
+                Log.e(TAG, "알 수 없는 호흡 패턴: '$pattern' → 영벡터로 대체됨")
+                floatArrayOf(0f, 0f, 0f)
+            }
 
         // -----------------------------
         // 4. 최종 MLP 입력 (sin, cos, one-hot 3차원 = 총 5차원)
@@ -118,15 +140,7 @@ object ModelInterpreter {
     @Throws(IOException::class)
     fun runModel2(context: Context?, features: AudioProcessor.FeatureSet, bpm: Int, bp: IntArray): String {
         Log.d(com.temrun_finalprojects.breathing.model.ModelInterpreter.TAG, "Model 2 시작")
-
-        val tflite = Interpreter(
-            com.temrun_finalprojects.util.FileUtil.loadModelFile(
-                context!!, "model2_lite_v1.tflite"
-            )
-        )
-
-        Log.d(com.temrun_finalprojects.breathing.model.ModelInterpreter.TAG, "Model 2 로드 완료")
-
+        val tflite = getModel2(context!!)
         // --------------------------
         // 1. MFCC (1, 13, 75, 1)
         // --------------------------
