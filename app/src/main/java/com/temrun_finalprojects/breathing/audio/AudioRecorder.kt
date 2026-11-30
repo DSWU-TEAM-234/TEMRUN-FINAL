@@ -15,6 +15,9 @@ import com.temrun_finalprojects.MainActivity
 import com.temrun_finalprojects.breathing.model.ModelInterpreter
 import com.temrun_finalprojects.perf.PerfMonitor
 import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AudioRecorder(private val context: Context) {
     private val handler = Handler()
@@ -28,10 +31,14 @@ class AudioRecorder(private val context: Context) {
     private var userPattern: String = "2:1"
     private var userBreathingPattern: IntArray = intArrayOf(2, 1)
 
-    private val model1Buffer = mutableListOf<Float>()
-    private val model2Buffer = mutableListOf<Float>()
+    private val model1Buffer = FloatRing(MODEL1_BUFFER_SIZE)
+    private val model2Buffer = FloatRing(MODEL2_BUFFER_SIZE)
+
     private var lastModel1ProcessTime = 0L
     private var lastModel2ProcessTime = 0L
+
+    private val inferExecutor = Executors.newSingleThreadExecutor()
+    private val inferBusy = AtomicBoolean(false)
 
 
     fun setUserSettings(bpm: Int, pattern: String, breathingPattern: IntArray) {
@@ -141,42 +148,52 @@ class AudioRecorder(private val context: Context) {
     fun stopRecording() {
         isRecording = false          // 루프가 끝나면 finally에서 stop/release
         Log.d("Recording status", "녹음 중지")
+        inferExecutor.shutdownNow()
     }
 
 
     private fun addToBuffers(audioFloat: FloatArray) {
-        // 모델1 버퍼 (3초)
-        model1Buffer.addAll(audioFloat.toList())
-        if (model1Buffer.size > MODEL1_BUFFER_SIZE) {
-            val excess = model1Buffer.size - MODEL1_BUFFER_SIZE
-            repeat(excess) { model1Buffer.removeAt(0) }
+        model1Buffer.add(audioFloat)
+        model2Buffer.add(audioFloat)
+    }
+
+    /*
+    * 두 모델이 inferBusy를 같이 쓰므로 동시에 돌지 않고, 추론이 아직 진행 중이면 그 턴은 건너뛰기
+    * */
+    private fun processBuffersIfReady() {
+        val now = System.currentTimeMillis()
+
+        // 모델1 (3초): 비정상 누적이 임계값 미만일 때
+        if (model1Buffer.size >= MODEL1_BUFFER_SIZE &&
+            now - lastModel1ProcessTime >= MODEL1_RECORD_SECONDS * 1000 &&
+            !ModelInterpreter.shouldUseModel2() &&
+            inferBusy.compareAndSet(false, true)
+        ) {
+            lastModel1ProcessTime = now
+            val snapshot = model1Buffer.toArray()
+            submitInference { processModel1(snapshot) }
+            return
         }
 
-        // 모델2 버퍼 (2초)
-        model2Buffer.addAll(audioFloat.toList())
-        if (model2Buffer.size > MODEL2_BUFFER_SIZE) {
-            val excess = model2Buffer.size - MODEL2_BUFFER_SIZE
-            repeat(excess) { model2Buffer.removeAt(0) }
+        // 모델2 (2초): 비정상 누적이 임계값 이상일 때
+        if (model2Buffer.size >= MODEL2_BUFFER_SIZE &&
+            now - lastModel2ProcessTime >= MODEL2_RECORD_SECONDS * 1000 &&
+            ModelInterpreter.shouldUseModel2() &&
+            inferBusy.compareAndSet(false, true)
+        ) {
+            lastModel2ProcessTime = now
+            val snapshot = model2Buffer.toArray()
+            submitInference { processModel2(snapshot) }
         }
     }
 
-    private fun processBuffersIfReady() {
-        val now = System.currentTimeMillis()
-        // 모델1(3초) 처리: abnormalCount < threshold
-        if (model1Buffer.size >= MODEL1_BUFFER_SIZE &&
-            now - lastModel1ProcessTime >= MODEL1_RECORD_SECONDS * 1000 &&
-            !ModelInterpreter.shouldUseModel2()
-        ) {
-            processModel1(model1Buffer.toFloatArray())
-            lastModel1ProcessTime = now
-        }
-        // 모델2(2초) 처리: abnormalCount ≥ threshold
-        if (model2Buffer.size >= MODEL2_BUFFER_SIZE &&
-            now - lastModel2ProcessTime >= MODEL2_RECORD_SECONDS * 1000 &&
-            ModelInterpreter.shouldUseModel2()
-        ) {
-            processModel2(model2Buffer.toFloatArray())
-            lastModel2ProcessTime = now
+    private fun submitInference(task: () -> Unit) {
+        try {
+            inferExecutor.execute {
+                try { task() } finally { inferBusy.set(false) }
+            }
+        } catch (e: RejectedExecutionException) {
+            inferBusy.set(false)   // 녹음 종료 후 들어온 요청은 무시
         }
     }
 
@@ -248,5 +265,29 @@ class AudioRecorder(private val context: Context) {
         private const val MODEL2_BUFFER_SIZE = SAMPLE_RATE * MODEL2_RECORD_SECONDS
     }
 
+}
+
+private class FloatRing(private val capacity: Int) {
+    private val data = FloatArray(capacity)
+    private var writePos = 0
+    var size = 0
+        private set
+
+    @Synchronized
+    fun add(src: FloatArray) {
+        for (v in src) {
+            data[writePos] = v
+            writePos = (writePos + 1) % capacity
+            if (size < capacity) size++
+        }
+    }
+
+    @Synchronized
+    fun toArray(): FloatArray {
+        val out = FloatArray(size)
+        val start = (writePos - size + capacity) % capacity
+        for (i in 0 until size) out[i] = data[(start + i) % capacity]
+        return out
+    }
 }
 
